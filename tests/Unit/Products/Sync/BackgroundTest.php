@@ -76,6 +76,8 @@ class BackgroundTest extends AbstractWPUnitTestWithOptionIsolationAndSafeFilteri
 			'wc_post_id_3' => 'DELETE',
 		];
 		$job      = $handler->create_job( [ 'requests' => $requests ] );
+		// process_job() initializes the progress before it calls process_items()
+		$job->progress = 0;
 
 		$updates = 0;
 		$this->add_filter_with_safe_teardown(
