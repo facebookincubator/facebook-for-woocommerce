@@ -71,6 +71,9 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	/** @var string transient key for caching sync in progress status */
 	protected $sync_in_progress_cache_key;
 
+	/** @var string value of the process lock row this instance holds, empty when it holds none */
+	protected $lock_value = '';
+
 
 	/**
 	 * Initiate new background job handler
@@ -115,6 +118,13 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 		// schedule the cron healthcheck
 		$this->schedule_event();
 
+		// A running process picks up newly queued jobs by itself: handle() releases the lock before it checks the
+		// queue for the last time and dispatches again, so a job queued while the lock is held is never stranded.
+		// Dispatching anyway would only occupy another PHP worker that exits on the lock.
+		if ( $this->is_process_running() ) {
+			return new \WP_Error( 'process_running', 'The background process is already running.' );
+		}
+
 		// perform remote post
 		return parent::dispatch();
 	}
@@ -131,6 +141,13 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	 */
 	public function maybe_handle() {
 
+		// The token is verified before anything else, so unauthenticated requests do no database work.
+		if ( ! $this->verify_dispatch_token() ) {
+			$this->maybe_handle_legacy_dispatch();
+
+			wp_die( -1, 403 );
+		}
+
 		if ( $this->is_process_running() ) {
 			// background process already running
 			wp_die();
@@ -141,39 +158,102 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 			wp_die();
 		}
 
+		$this->handle();
+
+		wp_die();
+	}
+
+
+	/**
+	 * Handles a request dispatched by a version that authenticated requests with a nonce instead of a dispatch token.
+	 *
+	 * Such requests are only in flight right after the plugin is updated. A nonce stays valid for up to a day, so a
+	 * valid one does not process the queue here: it only dispatches a token-authenticated request, as the cron
+	 * healthcheck would, so the queue keeps moving without waiting for the healthcheck. Accepted only during the legacy grace
+	 * period; this method can be removed in a later version.
+	 *
+	 * @since 3.7.10
+	 */
+	protected function maybe_handle_legacy_dispatch() {
+		// phpcs:ignore WordPress.Security.NonceVerification.Recommended -- The nonce is verified below.
+		if ( ! isset( $_REQUEST['nonce'] ) || ! $this->is_legacy_grace_period() ) {
+			return;
+		}
+
 		/**
-		 * WC core does 2 things here that can interfere with our nonce check:
-		 *
-		 * 1. WooCommerce starts a session due to our GET request to dispatch a job
-		 *  However, this happens *after* we've generated a nonce without a session (in CRON context)
-		 * 2. it then filters nonces for logged-out users indiscriminately without checking the nonce action; if
-		 *  there is a session created (and now the server does have one), it tries to filter every.single.nonce
-		 *  for logged-out users to use the customer session ID instead of 0 for user ID. We *want* to check
-		 *  against a UID of 0 (since that's how the nonce was created), so we temporarily pause the
-		 *  logged-out nonce hijacking before standing aside.
+		 * WooCommerce filters nonces for logged-out users to use the customer session ID instead of 0 for the user ID,
+		 * without checking the nonce action. Legacy requests were dispatched with a nonce created for user 0, so the
+		 * filter is paused while the nonce is verified.
 		 *
 		 * @see \WC_Session_Handler::init() when the action is hooked
 		 * @see \WC_Session_Handler::nonce_user_logged_out() WC < 5.3 callback
 		 * @see \WC_Session_Handler::maybe_update_nonce_user_logged_out() WC >= 5.3 callback
 		 */
-		if ( Compatibility::is_wc_version_gte( '5.3' ) ) {
-			$callback  = [ WC()->session, 'maybe_update_nonce_user_logged_out' ];
-			$arguments = 2;
-		} else {
-			$callback  = [ WC()->session, 'nonce_user_logged_out' ];
-			$arguments = 1;
+		$session = function_exists( 'WC' ) ? WC()->session : null;
+
+		if ( $session ) {
+			if ( Compatibility::is_wc_version_gte( '5.3' ) ) {
+				$callback  = [ $session, 'maybe_update_nonce_user_logged_out' ];
+				$arguments = 2;
+			} else {
+				$callback  = [ $session, 'nonce_user_logged_out' ];
+				$arguments = 1;
+			}
+
+			remove_filter( 'nonce_user_logged_out', $callback );
 		}
 
-		remove_filter( 'nonce_user_logged_out', $callback );
+		// phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized -- Nonces are compared as-is.
+		$is_valid_nonce = wp_verify_nonce( wp_unslash( $_REQUEST['nonce'] ), $this->identifier );
 
-		check_ajax_referer( $this->identifier, 'nonce' );
+		if ( $session ) {
+			add_filter( 'nonce_user_logged_out', $callback, 10, $arguments );
+		}
 
-		// sorry, later nonce users! please play again
-		add_filter( 'nonce_user_logged_out', $callback, 10, $arguments );
+		if ( ! $is_valid_nonce ) {
+			return;
+		}
 
-		$this->handle();
+		if ( ! $this->is_queue_empty() ) {
+			$this->dispatch();
+		}
 
 		wp_die();
+	}
+
+
+	/**
+	 * Determines whether requests and locks from the version before dispatch tokens are still honored.
+	 *
+	 * The grace period starts the first time this version checks it, rather than in an upgrade routine, as those only
+	 * run on admin page loads, which a store managed over the REST API may not see for days. An hour covers any
+	 * request dispatched or process lock taken by the previous version.
+	 *
+	 * @since 3.7.10
+	 * @return bool
+	 */
+	protected function is_legacy_grace_period() {
+		$option = "{$this->identifier}_token_auth_since";
+		$since  = get_option( $option );
+
+		if ( false === $since ) {
+			add_option( $option, time() );
+
+			return true;
+		}
+
+		return time() < (int) $since + HOUR_IN_SECONDS;
+	}
+
+
+	/**
+	 * Determines whether a process running the previous version holds its transient-based lock.
+	 *
+	 * @since 3.7.10
+	 * @return bool
+	 */
+	protected function is_legacy_lock_held() {
+		return $this->is_legacy_grace_period() && false !== get_transient( "{$this->identifier}_process_lock" );
 	}
 
 
@@ -262,57 +342,180 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	/**
 	 * Check whether background process is running or not
 	 *
-	 * Check whether the current process is already running
-	 * in a background process.
+	 * Reports whether another process holds an unexpired lock. Only lock_process() decides who runs, atomically,
+	 * so this is merely a cheap early exit for callers that would otherwise do wasted work.
 	 *
 	 * @since 4.4.0
 	 * @return bool True if processing is running, false otherwise
 	 */
 	protected function is_process_running() {
-		// add a random artificial delay to prevent a race condition if 2 or more processes are trying to
-		// process the job queue at the very same moment in time and neither of them have yet set the lock
-		// before the others are calling this method
-		usleep( wp_rand( 100000, 300000 ) );
-		return (bool) get_transient( "{$this->identifier}_process_lock" );
+		if ( $this->is_legacy_lock_held() ) {
+			return true;
+		}
+
+		$lock_value = $this->get_lock_value();
+
+		return null !== $lock_value && ! $this->is_lock_expired( $lock_value );
 	}
 
 
 	/**
 	 * Lock process
 	 *
-	 * Lock the process so that multiple instances can't run simultaneously.
-	 * Override if applicable, but the duration should be greater than that
-	 * defined in the time_exceeded() method.
+	 * Lock the process so that multiple instances can't run simultaneously. The lock is a row in the options table
+	 * holding a random token and an expiry time. It is created with INSERT IGNORE, which succeeds for exactly one
+	 * process, and released only by the process whose token it holds. A lock left behind by a process that died is
+	 * taken over once it has expired. The table is queried directly rather than through the options or transients
+	 * API, so a persistent object cache can't serve a stale lock or make the check-then-set non-atomic.
+	 *
+	 * Override if applicable, but the duration should be greater than that defined in the time_exceeded() method.
 	 *
 	 * @since 4.4.0
+	 * @return bool True if the lock was acquired, false if another process holds it
 	 */
 	protected function lock_process() {
+		global $wpdb;
+
+		// a process running the previous version may still be working through the queue right after an update
+		if ( $this->is_legacy_lock_held() ) {
+			return false;
+		}
+
+		$lock_name  = $this->get_lock_name();
+		$lock_value = wp_generate_password( 32, false ) . '|' . ( time() + $this->get_lock_duration() );
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic lock acquisition; must bypass the object cache.
+		$acquired = 1 === $wpdb->query(
+			$wpdb->prepare(
+				"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+				$lock_name,
+				$lock_value
+			)
+		);
+
+		if ( ! $acquired ) {
+			$current_value = $this->get_lock_value();
+
+			if ( null === $current_value || ! $this->is_lock_expired( $current_value ) ) {
+				return false;
+			}
+
+			// take over the expired lock, unless another process took it over first
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic compare-and-swap of the lock; must bypass the object cache.
+			$acquired = 1 === $wpdb->query(
+				$wpdb->prepare(
+					"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+					$lock_value,
+					$lock_name,
+					$current_value
+				)
+			);
+
+			if ( ! $acquired ) {
+				return false;
+			}
+		}
+
+		$this->lock_value = $lock_value;
 		// set start time of current process
 		$this->start_time = time();
-		// set lock duration to 1 minute by default
-		$lock_duration = ( property_exists( $this, 'queue_lock_time' ) ) ? $this->queue_lock_time : 60;
-		/**
-		 * Filter the queue lock time
-		 *
-		 * @since 4.4.0
-		 * @param int $lock_duration Lock duration in seconds
-		 */
-		$lock_duration = apply_filters( "{$this->identifier}_queue_lock_time", $lock_duration );
-		set_transient( "{$this->identifier}_process_lock", microtime(), $lock_duration );
+
+		return true;
 	}
 
 
 	/**
 	 * Unlock process
 	 *
-	 * Unlock the process so that other instances can spawn.
+	 * Unlock the process so that other instances can spawn. Only releases the lock this instance holds, so a process
+	 * that outlived its lock can't release the lock of the process that took it over.
 	 *
 	 * @since 4.4.0
 	 * @return BackgroundJobHandler
 	 */
 	protected function unlock_process() {
-		delete_transient( "{$this->identifier}_process_lock" );
+		global $wpdb;
+
+		if ( '' === $this->lock_value ) {
+			return $this;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Releases the lock only if this process still holds it; must bypass the object cache.
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name = %s AND option_value = %s",
+				$this->get_lock_name(),
+				$this->lock_value
+			)
+		);
+
+		$this->lock_value = '';
+
 		return $this;
+	}
+
+
+	/**
+	 * Gets the option name of the process lock row.
+	 *
+	 * @since 3.7.10
+	 * @return string
+	 */
+	protected function get_lock_name() {
+		return "{$this->identifier}_process_lock";
+	}
+
+
+	/**
+	 * Gets how long, in seconds, a process lock is valid for.
+	 *
+	 * @since 3.7.10
+	 * @return int
+	 */
+	protected function get_lock_duration() {
+		// set lock duration to 1 minute by default
+		$lock_duration = ( property_exists( $this, 'queue_lock_time' ) ) ? $this->queue_lock_time : 60;
+
+		/**
+		 * Filter the queue lock time
+		 *
+		 * @since 4.4.0
+		 * @param int $lock_duration Lock duration in seconds
+		 */
+		return (int) apply_filters( "{$this->identifier}_queue_lock_time", $lock_duration );
+	}
+
+
+	/**
+	 * Gets the value of the process lock row, read from the database.
+	 *
+	 * @since 3.7.10
+	 * @return string|null The lock value, or null when no process holds the lock
+	 */
+	protected function get_lock_value() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the live lock state; must bypass the object cache.
+		return $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+				$this->get_lock_name()
+			)
+		);
+	}
+
+
+	/**
+	 * Determines whether a process lock value has expired.
+	 *
+	 * @since 3.7.10
+	 * @param string $lock_value the lock value, formatted as "{token}|{expiry timestamp}"
+	 * @return bool
+	 */
+	protected function is_lock_expired( $lock_value ) {
+		$parts = explode( '|', (string) $lock_value );
+
+		return ! isset( $parts[1] ) || (int) $parts[1] <= time();
 	}
 
 
@@ -642,7 +845,11 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	 * @throws \Exception Upon error.
 	 */
 	protected function handle() {
-		$this->lock_process();
+		// Acquired here, after maybe_handle() verified the nonce, so unauthenticated requests can't hold the lock.
+		if ( ! $this->lock_process() ) {
+			// another process is handling the queue
+			wp_die();
+		}
 
 		do {
 			// Get next job in the queue
@@ -656,7 +863,12 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 			$this->process_job( $job );
 		} while ( ! $this->time_exceeded() && ! $this->memory_exceeded() && ! $this->is_queue_empty() );
 
+		// Unlock before the final queue check: dispatch() skips the loopback request while the lock is held, so a job
+		// queued until now relies on this check, and one queued after the unlock dispatches by itself.
 		$this->unlock_process();
+
+		// Read the queue from the database, not a cached result that may predate a job queued while running.
+		delete_transient( $this->queue_empty_cache_key );
 
 		// Start next job or complete process
 		if ( ! $this->is_queue_empty() ) {
@@ -909,6 +1121,42 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 		* @param \stdClass|object $job the job that was deleted from database
 		*/
 		do_action( "{$this->identifier}_job_deleted", $job );
+	}
+
+
+	/**
+	 * Deletes jobs with the given status, at most $limit of them, oldest first.
+	 *
+	 * Does not run the job_deleted action, as it is meant for bulk cleanup.
+	 *
+	 * @since 3.7.10
+	 *
+	 * @param string $status job status
+	 * @param int    $limit maximum number of jobs to delete
+	 * @return int number of jobs deleted
+	 */
+	protected function delete_jobs_by_status( $status, $limit ) {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Bulk-deletes background jobs stored as options; write operation, caching not applicable.
+		$deleted = $wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options}
+				WHERE option_name LIKE %s
+				AND option_value LIKE %s
+				ORDER BY option_id ASC
+				LIMIT %d",
+				$wpdb->esc_like( "{$this->identifier}_job_" ) . '%',
+				'%' . $wpdb->esc_like( '"status":"' . sanitize_key( $status ) . '"' ) . '%',
+				$limit
+			)
+		);
+
+		if ( $deleted ) {
+			$this->invalidate_queue_cache();
+		}
+
+		return (int) $deleted;
 	}
 
 

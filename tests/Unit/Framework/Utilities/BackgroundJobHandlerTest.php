@@ -487,6 +487,327 @@ class BackgroundJobHandlerTest extends AbstractWPUnitTestWithOptionIsolationAndS
 		$this->assertEquals( 'test_background_job_queue_empty', $queue_key );
 		$this->assertEquals( 'test_background_job_sync_in_progress', $sync_key );
 	}
+
+	// ==========================================================================
+	// Tests for the process lock
+	// ==========================================================================
+
+	/**
+	 * Reads the lock row straight from the database.
+	 */
+	private function get_lock_row_value() {
+		global $wpdb;
+
+		return $wpdb->get_var( "SELECT option_value FROM {$wpdb->options} WHERE option_name = 'test_background_job_process_lock'" );
+	}
+
+	/**
+	 * Writes the lock row as another process would.
+	 */
+	private function insert_lock_row( string $value ) {
+		global $wpdb;
+
+		$wpdb->insert(
+			$wpdb->options,
+			[
+				'option_name'  => 'test_background_job_process_lock',
+				'option_value' => $value,
+				'autoload'     => 'no',
+			]
+		);
+	}
+
+	/**
+	 * Test that a free lock is acquired and the process is reported as running
+	 */
+	public function test_lock_process_acquires_free_lock() {
+		$this->assertTrue( $this->invokeMethod( $this->handler, 'lock_process' ) );
+		$this->assertNotNull( $this->get_lock_row_value() );
+		$this->assertTrue( $this->invokeMethod( new TestableBackgroundJobHandler(), 'is_process_running' ) );
+	}
+
+	/**
+	 * Test that only one of several processes acquires the lock
+	 */
+	public function test_lock_process_fails_while_another_process_holds_lock() {
+		$this->assertTrue( $this->invokeMethod( $this->handler, 'lock_process' ) );
+
+		$other = new TestableBackgroundJobHandler();
+
+		$this->assertFalse( $this->invokeMethod( $other, 'lock_process' ) );
+		$this->assertSame( '', $this->get_protected_property( $other, 'lock_value' ) );
+	}
+
+	/**
+	 * Test that a lock left behind by a dead process is taken over once expired
+	 */
+	public function test_lock_process_takes_over_expired_lock() {
+		$this->insert_lock_row( 'dead-process|' . ( time() - 1 ) );
+
+		$this->assertFalse( $this->invokeMethod( $this->handler, 'is_process_running' ) );
+		$this->assertTrue( $this->invokeMethod( $this->handler, 'lock_process' ) );
+		$this->assertSame( $this->get_protected_property( $this->handler, 'lock_value' ), $this->get_lock_row_value() );
+	}
+
+	/**
+	 * Test that an unexpired lock held by another process is not taken over
+	 */
+	public function test_lock_process_does_not_take_over_unexpired_lock() {
+		$other_lock = 'other-process|' . ( time() + 60 );
+		$this->insert_lock_row( $other_lock );
+
+		$this->assertTrue( $this->invokeMethod( $this->handler, 'is_process_running' ) );
+		$this->assertFalse( $this->invokeMethod( $this->handler, 'lock_process' ) );
+		$this->assertSame( $other_lock, $this->get_lock_row_value() );
+	}
+
+	/**
+	 * Test that the lock duration filter sets the lock expiry
+	 */
+	public function test_lock_process_uses_lock_duration_filter() {
+		$this->add_filter_with_safe_teardown(
+			'test_background_job_queue_lock_time',
+			function () {
+				return 300;
+			}
+		);
+
+		$this->invokeMethod( $this->handler, 'lock_process' );
+
+		$parts = explode( '|', $this->get_lock_row_value() );
+		$this->assertEqualsWithDelta( time() + 300, (int) $parts[1], 2 );
+	}
+
+	/**
+	 * Test that a process releases its own lock
+	 */
+	public function test_unlock_process_releases_own_lock() {
+		$this->invokeMethod( $this->handler, 'lock_process' );
+		$this->invokeMethod( $this->handler, 'unlock_process' );
+
+		$this->assertNull( $this->get_lock_row_value() );
+		$this->assertFalse( $this->invokeMethod( $this->handler, 'is_process_running' ) );
+	}
+
+	/**
+	 * Test that a process that outlived its lock can't release the lock of the process that took it over
+	 */
+	public function test_unlock_process_keeps_lock_taken_over_by_another_process() {
+		global $wpdb;
+
+		$other_lock = 'other-process|' . ( time() + 60 );
+		$this->invokeMethod( $this->handler, 'lock_process' );
+		$wpdb->update( $wpdb->options, [ 'option_value' => $other_lock ], [ 'option_name' => 'test_background_job_process_lock' ] );
+
+		$this->invokeMethod( $this->handler, 'unlock_process' );
+
+		$this->assertSame( $other_lock, $this->get_lock_row_value() );
+	}
+
+	/**
+	 * Test that a process that never acquired the lock doesn't release it
+	 */
+	public function test_unlock_process_without_lock_keeps_lock() {
+		$this->insert_lock_row( 'other-process|' . ( time() + 60 ) );
+
+		$this->invokeMethod( $this->handler, 'unlock_process' );
+
+		$this->assertNotNull( $this->get_lock_row_value() );
+	}
+
+	/**
+	 * Test that dispatch() skips the loopback request while another process holds the lock
+	 */
+	public function test_dispatch_skips_loopback_request_while_process_running() {
+		$requests = 0;
+		$this->add_filter_with_safe_teardown(
+			'pre_http_request',
+			function () use ( &$requests ) {
+				++$requests;
+				return [ 'response' => [ 'code' => 200 ] ];
+			}
+		);
+		// the test handler skips the constructor that registers the cron interval
+		$this->add_filter_with_safe_teardown( 'cron_schedules', [ $this->handler, 'schedule_cron_healthcheck' ] );
+		$this->insert_lock_row( 'other-process|' . ( time() + 60 ) );
+
+		$result = $this->handler->dispatch();
+
+		$this->assertWPError( $result );
+		$this->assertSame( 0, $requests );
+		$this->assertNotFalse( wp_next_scheduled( 'test_background_job_cron' ), 'The cron healthcheck should still be scheduled' );
+
+		wp_clear_scheduled_hook( 'test_background_job_cron' );
+	}
+
+	/**
+	 * Test that dispatch() sends the loopback request when no process holds the lock
+	 */
+	public function test_dispatch_sends_loopback_request_when_no_process_running() {
+		$requests = 0;
+		$this->add_filter_with_safe_teardown(
+			'pre_http_request',
+			function () use ( &$requests ) {
+				++$requests;
+				return [ 'response' => [ 'code' => 200 ] ];
+			}
+		);
+		$this->insert_lock_row( 'dead-process|' . ( time() - 1 ) );
+
+		$this->handler->dispatch();
+
+		$this->assertSame( 1, $requests );
+
+		wp_clear_scheduled_hook( 'test_background_job_cron' );
+	}
+
+	// ==========================================================================
+	// Tests for request authentication and the legacy grace period
+	// ==========================================================================
+
+	/**
+	 * Runs maybe_handle() and returns the message it died with.
+	 */
+	private function run_maybe_handle(): string {
+		try {
+			$this->handler->maybe_handle();
+		} catch ( \WPDieException $e ) {
+			return $e->getMessage();
+		}
+
+		$this->fail( 'maybe_handle() should always die' );
+	}
+
+	/**
+	 * Records loopback requests instead of sending them, and returns the counter.
+	 */
+	private function &count_loopback_requests(): array {
+		$requests = [];
+		$this->add_filter_with_safe_teardown(
+			'pre_http_request',
+			function ( $preempt, $args, $url ) use ( &$requests ) {
+				$requests[] = $url;
+				return [ 'response' => [ 'code' => 200 ] ];
+			},
+			10,
+			3
+		);
+		// the test handler skips the constructor that registers the cron interval
+		$this->add_filter_with_safe_teardown( 'cron_schedules', [ $this->handler, 'schedule_cron_healthcheck' ] );
+
+		return $requests;
+	}
+
+	/**
+	 * Test that a request without a valid token or legacy nonce is rejected
+	 */
+	public function test_maybe_handle_rejects_request_without_valid_token() {
+		$_REQUEST['token'] = 'not-a-token';
+
+		$this->assertSame( '-1', $this->run_maybe_handle() );
+
+		unset( $_REQUEST['token'] );
+	}
+
+	/**
+	 * Test that a request dispatched by the previous version only dispatches a token-authenticated request
+	 */
+	public function test_maybe_handle_redispatches_legacy_request_during_grace_period() {
+		set_current_screen( 'dashboard' );
+		$requests = &$this->count_loopback_requests();
+		$job      = $this->handler->create_job( [ 'data' => [ 'item' ] ] );
+		wp_set_current_user( 0 );
+		$_REQUEST['nonce'] = wp_create_nonce( 'test_background_job' );
+
+		$this->assertSame( '', $this->run_maybe_handle() );
+
+		$this->assertCount( 1, $requests );
+		$this->assertStringContainsString( 'token=', $requests[0] );
+		$this->assertSame( 'queued', $this->handler->get_job( $job->id )->status, 'The legacy request should not process the queue' );
+
+		unset( $_REQUEST['nonce'] );
+		wp_clear_scheduled_hook( 'test_background_job_cron' );
+		set_current_screen( null );
+	}
+
+	/**
+	 * Test that a request dispatched by the previous version is rejected after the grace period
+	 */
+	public function test_maybe_handle_rejects_legacy_request_after_grace_period() {
+		$requests = &$this->count_loopback_requests();
+		$this->mock_set_option( 'test_background_job_token_auth_since', time() - HOUR_IN_SECONDS - 1 );
+		$this->handler->create_job( [ 'data' => [ 'item' ] ] );
+		wp_set_current_user( 0 );
+		$_REQUEST['nonce'] = wp_create_nonce( 'test_background_job' );
+
+		$this->assertSame( '-1', $this->run_maybe_handle() );
+		$this->assertCount( 0, $requests );
+
+		unset( $_REQUEST['nonce'] );
+	}
+
+	/**
+	 * Test that an invalid legacy nonce is rejected during the grace period
+	 */
+	public function test_maybe_handle_rejects_invalid_legacy_nonce() {
+		$requests          = &$this->count_loopback_requests();
+		$_REQUEST['nonce'] = 'not-a-nonce';
+
+		$this->assertSame( '-1', $this->run_maybe_handle() );
+		$this->assertCount( 0, $requests );
+
+		unset( $_REQUEST['nonce'] );
+	}
+
+	/**
+	 * Test that the lock of a process running the previous version is honored during the grace period only
+	 */
+	public function test_legacy_lock_is_honored_during_grace_period_only() {
+		set_transient( 'test_background_job_process_lock', microtime(), 60 );
+
+		$this->assertTrue( $this->invokeMethod( $this->handler, 'is_process_running' ) );
+		$this->assertFalse( $this->invokeMethod( $this->handler, 'lock_process' ) );
+
+		$this->mock_set_option( 'test_background_job_token_auth_since', time() - HOUR_IN_SECONDS - 1 );
+
+		$this->assertFalse( $this->invokeMethod( $this->handler, 'is_process_running' ) );
+		$this->assertTrue( $this->invokeMethod( $this->handler, 'lock_process' ) );
+
+		delete_transient( 'test_background_job_process_lock' );
+	}
+
+	/**
+	 * Test that the grace period starts the first time it is checked
+	 */
+	public function test_legacy_grace_period_starts_when_first_checked() {
+		delete_option( 'test_background_job_token_auth_since' );
+
+		$this->assertTrue( $this->invokeMethod( $this->handler, 'is_legacy_grace_period' ) );
+		$this->assertEqualsWithDelta( time(), (int) get_option( 'test_background_job_token_auth_since' ), 2 );
+	}
+
+	// ==========================================================================
+	// Tests for delete_jobs_by_status()
+	// ==========================================================================
+
+	/**
+	 * Test that only jobs with the given status are deleted, oldest first, up to the limit
+	 */
+	public function test_delete_jobs_by_status_deletes_oldest_jobs_with_status_up_to_limit() {
+		$completed = [];
+		for ( $i = 0; $i < 3; $i++ ) {
+			$completed[] = $this->handler->complete_job( $this->handler->create_job( [ 'data' => [ $i ] ] ) );
+		}
+		$queued = $this->handler->create_job( [ 'data' => [ 'queued' ] ] );
+
+		$deleted = $this->invokeMethod( $this->handler, 'delete_jobs_by_status', [ 'completed', 2 ] );
+
+		$this->assertSame( 2, $deleted );
+		$this->assertNull( $this->handler->get_job( $completed[0]->id ) );
+		$this->assertNull( $this->handler->get_job( $completed[1]->id ) );
+		$this->assertNotNull( $this->handler->get_job( $completed[2]->id ) );
+		$this->assertNotNull( $this->handler->get_job( $queued->id ) );
+	}
 }
 
 /**
