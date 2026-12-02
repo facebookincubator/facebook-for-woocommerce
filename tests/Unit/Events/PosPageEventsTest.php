@@ -11,7 +11,6 @@ declare( strict_types=1 );
 namespace WooCommerce\Facebook\Tests\Unit\Events;
 
 use WC_Facebookcommerce_EventsTracker;
-use WooCommerce\Facebook\Events\AAMSettings;
 use WooCommerce\Facebook\Events\POS\POS_Integration_Interface;
 use WooCommerce\Facebook\Tests\AbstractWPUnitTestWithSafeFiltering;
 
@@ -90,16 +89,7 @@ class PosPageEventsTest extends AbstractWPUnitTestWithSafeFiltering {
 			}
 		);
 
-		return new WC_Facebookcommerce_EventsTracker(
-			array(),
-			new AAMSettings(
-				array(
-					'enableAutomaticMatching'        => false,
-					'enabledAutomaticMatchingFields' => array(),
-					'pixelId'                        => 'test_pixel_123',
-				)
-			)
-		);
+		return new WC_Facebookcommerce_EventsTracker( array() );
 	}
 
 	/**

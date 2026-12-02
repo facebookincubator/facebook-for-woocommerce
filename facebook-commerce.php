@@ -9,7 +9,6 @@
  */
 
 use WooCommerce\Facebook\Admin;
-use WooCommerce\Facebook\Events\AAMSettings;
 use WooCommerce\Facebook\Framework\Api\Exception as ApiException;
 use WooCommerce\Facebook\Framework\Helper;
 use WooCommerce\Facebook\Framework\Plugin\Exception as PluginException;
@@ -453,9 +452,7 @@ class WC_Facebookcommerce_Integration extends WC_Integration {
 				\WooCommerce\Facebook\Events\FacebookSignalsState::hold();
 			}
 
-			$aam_settings         = $this->load_aam_settings_of_pixel();
-			$user_info            = WC_Facebookcommerce_Utils::get_user_info( $aam_settings );
-			$this->events_tracker = new WC_Facebookcommerce_EventsTracker( $user_info, $aam_settings );
+			$this->events_tracker = new WC_Facebookcommerce_EventsTracker( WC_Facebookcommerce_Utils::get_user_info() );
 		}
 
 		// Sync products created or updated outside the admin product editor, such as through the
@@ -554,59 +551,15 @@ class WC_Facebookcommerce_Integration extends WC_Integration {
 	}
 
 	/**
-	 * Returns user_info for the currently installed pixel using AAM settings.
+	 * Returns the advanced matching user_info for the current user.
 	 *
-	 * Public wrapper for external callers (e.g. AJAX handlers) that should not
-	 * access internal AAM loading methods directly.
+	 * Public wrapper for external callers (e.g. AJAX handlers).
 	 *
 	 * @return array
 	 * @since 3.7.0
 	 */
 	public function get_pixel_user_info_for_release() {
-		$aam_settings = $this->load_aam_settings_of_pixel();
-
-		return WC_Facebookcommerce_Utils::get_user_info( $aam_settings );
-	}
-
-	/**
-	 * Returns the Automatic advanced matching of this pixel
-	 *
-	 * @return AAMSettings
-	 * @since 2.0.3
-	 */
-	private function load_aam_settings_of_pixel() {
-		$installed_pixel = $this->get_facebook_pixel_id();
-		// If no pixel is installed, reading the DB is not needed.
-		if ( ! $installed_pixel ) {
-			return null;
-		}
-		$config_key       = 'wc_facebook_aam_settings';
-		$saved_value      = get_transient( $config_key );
-		$refresh_interval = 10 * MINUTE_IN_SECONDS;
-		$aam_settings     = null;
-		// If wc_facebook_aam_settings is present in the DB it is converted into an AAMSettings object.
-		if ( false !== $saved_value ) {
-			$cached_aam_settings = new AAMSettings( json_decode( $saved_value, true ) );
-			// This condition is added because
-			// it is possible that the AAMSettings saved do not belong to the current
-			// installed pixel
-			// because the admin could have changed the connection to Facebook
-			// during the refresh interval.
-			if ( $cached_aam_settings->get_pixel_id() === $installed_pixel ) {
-				$aam_settings = $cached_aam_settings;
-			}
-		}
-		// If the settings are not present or invalid
-		// they are fetched from Facebook domain
-		// and cached in WP database if they are not null.
-		if ( ! $aam_settings ) {
-			$aam_settings = AAMSettings::build_from_pixel_id( $installed_pixel );
-			if ( $aam_settings ) {
-				set_transient( $config_key, strval( $aam_settings ), $refresh_interval );
-			}
-		}
-
-		return $aam_settings;
+		return WC_Facebookcommerce_Utils::get_user_info();
 	}
 
 	/**

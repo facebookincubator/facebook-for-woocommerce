@@ -12,7 +12,6 @@ namespace WooCommerce\Facebook\Tests\Unit\Events;
 
 use WC_Facebookcommerce_EventsTracker;
 use WC_Facebookcommerce_Integration;
-use WooCommerce\Facebook\Events\AAMSettings;
 use WooCommerce\Facebook\Events\POS\POS_Integration_Interface;
 use WooCommerce\Facebook\Tests\AbstractWPUnitTestWithSafeFiltering;
 
@@ -85,18 +84,7 @@ class OfflinePurchaseTriggerTest extends AbstractWPUnitTestWithSafeFiltering {
 		// The real tracker, with only the network call replaced: the test decides
 		// whether delivery succeeds, and can see what was sent.
 		$this->tracker = $this->getMockBuilder( WC_Facebookcommerce_EventsTracker::class )
-			->setConstructorArgs(
-				array(
-					array(),
-					new AAMSettings(
-						array(
-							'enableAutomaticMatching'        => false,
-							'enabledAutomaticMatchingFields' => array(),
-							'pixelId'                        => 'test_pixel_123',
-						)
-					),
-				)
-			)
+			->setConstructorArgs( array( array() ) )
 			->onlyMethods( array( 'send_api_event' ) )
 			->getMock();
 

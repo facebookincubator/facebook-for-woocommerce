@@ -11,7 +11,6 @@ declare( strict_types=1 );
 namespace WooCommerce\Facebook\Tests\Unit\Events;
 
 use WC_Facebookcommerce_EventsTracker;
-use WooCommerce\Facebook\Events\AAMSettings;
 use WooCommerce\Facebook\Events\Event;
 use WooCommerce\Facebook\Tests\AbstractWPUnitTestWithSafeFiltering;
 
@@ -58,16 +57,7 @@ class SendApiEventResultTest extends AbstractWPUnitTestWithSafeFiltering {
 			}
 		);
 
-		$this->tracker = new WC_Facebookcommerce_EventsTracker(
-			array(),
-			new AAMSettings(
-				array(
-					'enableAutomaticMatching'        => false,
-					'enabledAutomaticMatchingFields' => array(),
-					'pixelId'                        => 'test_pixel_123',
-				)
-			)
-		);
+		$this->tracker = new WC_Facebookcommerce_EventsTracker( array() );
 	}
 
 	public function tearDown(): void {

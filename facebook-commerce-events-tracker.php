@@ -68,9 +68,6 @@ if ( ! class_exists( 'WC_Facebookcommerce_EventsTracker' ) ) :
 		 */
 		private $deferred_purchase_order_ids = array();
 
-		/** @var AAMSettings aam settings instance, used to filter advanced matching fields*/
-		private $aam_settings;
-
 		/** @var bool whether the pixel should be enabled */
 		private $is_pixel_enabled;
 
@@ -114,17 +111,15 @@ if ( ! class_exists( 'WC_Facebookcommerce_EventsTracker' ) ) :
 		/**
 		 * Events tracker constructor.
 		 *
-		 * @param array       $user_info
-		 * @param AAMSettings $aam_settings
+		 * @param array $user_info advanced matching data for the current user.
 		 */
-		public function __construct( $user_info, $aam_settings ) {
+		public function __construct( $user_info ) {
 
 			if ( ! $this->is_pixel_enabled() ) {
 				return;
 			}
 
 			$this->pixel          = new \WC_Facebookcommerce_Pixel( $user_info );
-			$this->aam_settings   = $aam_settings;
 			$this->tracked_events = array();
 
 			// Initialize external JS hooks early so script is enqueued before wp_enqueue_scripts fires.
@@ -2844,6 +2839,10 @@ if ( ! class_exists( 'WC_Facebookcommerce_EventsTracker' ) ) :
 		/**
 		 * Gets advanced matching information from a given order
 		 *
+		 * This is manual advanced matching, so the pixel's Automatic Advanced
+		 * Matching (AAM) settings are not applied: every billing field the order
+		 * carries is sent.
+		 *
 		 * @since 2.0.3
 		 *
 		 * @param \WC_Order $order
@@ -2851,9 +2850,6 @@ if ( ! class_exists( 'WC_Facebookcommerce_EventsTracker' ) ) :
 		 * @return array
 		 */
 		private function get_user_data_from_billing_address( $order ) {
-			if ( null === $this->aam_settings || ! $this->aam_settings->get_enable_automatic_matching() ) {
-				return array();
-			}
 			$user_data = $this->pixel->get_user_info();
 			self::update_array_if_not_null( $order->get_billing_first_name(), $user_data, 'fn' );
 			self::update_array_if_not_null( $order->get_billing_last_name(), $user_data, 'ln' );
@@ -2865,15 +2861,12 @@ if ( ! class_exists( 'WC_Facebookcommerce_EventsTracker' ) ) :
 			self::update_array_if_not_null( $order->get_billing_phone(), $user_data, 'ph' );
 			self::update_array_if_not_null( strval( $order->get_user_id() ), $user_data, 'external_id' );
 
-			foreach ( $user_data as $field => $value ) {
-				if ( null === $value || '' === $value ||
-					! in_array( $field, $this->aam_settings->get_enabled_automatic_matching_fields(), true )
-				) {
-					unset( $user_data[ $field ] );
+			return array_filter(
+				$user_data,
+				static function ( $value ) {
+					return null !== $value && '' !== $value;
 				}
-			}
-
-			return $user_data;
+			);
 		}
 
 		/**

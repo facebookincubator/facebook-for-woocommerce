@@ -12,7 +12,6 @@ namespace WooCommerce\Facebook\Tests\Unit\Events;
 
 use ReflectionClass;
 use WC_Facebookcommerce_EventsTracker;
-use WooCommerce\Facebook\Events\AAMSettings;
 use WooCommerce\Facebook\Events\Event;
 use WooCommerce\Facebook\Events\FacebookSignalsState;
 use WooCommerce\Facebook\Tests\AbstractWPUnitTestWithSafeFiltering;
@@ -53,15 +52,7 @@ class OfflineEventSignalsHoldTest extends AbstractWPUnitTestWithSafeFiltering {
 			}
 		);
 
-		$aam_settings = new AAMSettings(
-			array(
-				'enableAutomaticMatching'        => true,
-				'enabledAutomaticMatchingFields' => array( 'em' ),
-				'pixelId'                        => 'test_pixel_123',
-			)
-		);
-
-		$this->instance = new WC_Facebookcommerce_EventsTracker( array(), $aam_settings );
+		$this->instance = new WC_Facebookcommerce_EventsTracker( array() );
 	}
 
 	public function tearDown(): void {
