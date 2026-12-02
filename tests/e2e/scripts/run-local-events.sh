@@ -457,10 +457,6 @@ TRANSIENT_KEY="_wc_facebook_for_woocommerce_rollout_switch_flag_${PLUGIN_VERSION
 
 "${WP_CLI[@]}" option get wc_facebook_for_woocommerce_rollout_switches --format=json --skip-plugins --skip-themes || true
 
-# Force AAM (advanced matching) settings so hashed PII fields are present consistently in local runs.
-# This avoids dependence on remote connect.facebook.net in flaky local environments.
-"${WP_CLI[@]}" eval '$aam=array("enableAutomaticMatching"=>true,"enabledAutomaticMatchingFields"=>array("em","fn","ln","external_id","ct","zp","country","st","ph"),"pixelId"=>get_option("wc_facebook_pixel_id","")); set_transient("wc_facebook_aam_settings", wp_json_encode($aam), 10 * MINUTE_IN_SECONDS); echo "aam=ok\n";' --skip-plugins --skip-themes
-
 # Ensure test users/passwords are as expected.
 if [[ "$SYNC_TEST_USERS" == "1" ]]; then
   echo "👤 Syncing WP test user passwords"

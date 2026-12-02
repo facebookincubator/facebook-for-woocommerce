@@ -12,7 +12,6 @@ namespace WooCommerce\Facebook\Tests\Unit\Events;
 
 use ReflectionClass;
 use WC_Facebookcommerce_EventsTracker;
-use WooCommerce\Facebook\Events\AAMSettings;
 use WooCommerce\Facebook\Events\POS\POS_Integration_Interface;
 use WooCommerce\Facebook\Tests\AbstractWPUnitTestWithSafeFiltering;
 
@@ -26,9 +25,6 @@ use WooCommerce\Facebook\Tests\AbstractWPUnitTestWithSafeFiltering;
  * @covers WC_Facebookcommerce_EventsTracker
  */
 class OfflineEventUserDataTest extends AbstractWPUnitTestWithSafeFiltering {
-
-	/** @var string[] every advanced matching field the offline path can populate */
-	private const ALL_FIELDS = array( 'em', 'fn', 'ln', 'ph', 'ct', 'st', 'zp', 'country', 'external_id' );
 
 	/** @var string|null */
 	private $original_user_agent;
@@ -64,23 +60,10 @@ class OfflineEventUserDataTest extends AbstractWPUnitTestWithSafeFiltering {
 	/**
 	 * Creates a tracker.
 	 *
-	 * The advanced matching settings are only there to satisfy the constructor, and
-	 * to show they are ignored by the offline path.
-	 *
-	 * @param bool     $matching_enabled whether automatic advanced matching is on.
-	 * @param string[] $fields           the enabled matching fields.
 	 * @return WC_Facebookcommerce_EventsTracker
 	 */
-	private function create_tracker( bool $matching_enabled = true, array $fields = self::ALL_FIELDS ): WC_Facebookcommerce_EventsTracker {
-		$aam_settings = new AAMSettings(
-			array(
-				'enableAutomaticMatching'        => $matching_enabled,
-				'enabledAutomaticMatchingFields' => $fields,
-				'pixelId'                        => 'test_pixel_123',
-			)
-		);
-
-		return new WC_Facebookcommerce_EventsTracker( array(), $aam_settings );
+	private function create_tracker(): WC_Facebookcommerce_EventsTracker {
+		return new WC_Facebookcommerce_EventsTracker( array() );
 	}
 
 	/**
@@ -214,16 +197,6 @@ class OfflineEventUserDataTest extends AbstractWPUnitTestWithSafeFiltering {
 		$this->assertSame( array( 'ph' => '5559876543' ), $user_data );
 	}
 
-	public function test_advanced_matching_settings_do_not_apply() {
-		// The pixel's advanced matching settings govern storefront matching; an
-		// in-store sale must be reported the same way whatever they are set to.
-		$tracker = $this->create_tracker( false, array() );
-
-		$user_data = $this->get_user_data( $tracker, $this->make_order( 0 ), $this->make_integration() );
-
-		$this->assertSame( 'customer@example.com', $user_data['em'] );
-		$this->assertSame( '5551234567', $user_data['ph'] );
-	}
 	/**
 	 * @dataProvider guest_placeholder_provider
 	 *

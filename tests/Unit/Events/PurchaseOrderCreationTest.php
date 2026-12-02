@@ -11,7 +11,6 @@ declare( strict_types=1 );
 namespace WooCommerce\Facebook\Tests\Unit\Events;
 
 use WC_Facebookcommerce_EventsTracker;
-use WooCommerce\Facebook\Events\AAMSettings;
 use WooCommerce\Facebook\Tests\AbstractWPUnitTestWithSafeFiltering;
 
 /**
@@ -45,10 +44,7 @@ class PurchaseOrderCreationTest extends AbstractWPUnitTestWithSafeFiltering {
 				);
 			}
 		);
-		$this->tracker = new WC_Facebookcommerce_EventsTracker(
-			array(),
-			new AAMSettings( array( 'pixelId' => 'test_pixel_123' ) )
-		);
+		$this->tracker = new WC_Facebookcommerce_EventsTracker( array() );
 	}
 
 	public function tearDown(): void {

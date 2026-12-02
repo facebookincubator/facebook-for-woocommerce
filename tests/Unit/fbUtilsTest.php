@@ -34,6 +34,51 @@ class fbUtilsTest extends \WP_UnitTestCase {
         parent::tearDown();
     }
 
+	/**
+	 * Logged-in user details are manual advanced matching and are always returned,
+	 * without being filtered by the pixel's Automatic Advanced Matching settings.
+	 */
+	public function test_get_user_info_returns_logged_in_user_details() {
+		$user_id = self::factory()->user->create(
+			array(
+				'user_email' => 'Shopper@Example.com',
+				'first_name' => 'Sam',
+				'last_name'  => 'Shopper',
+			)
+		);
+		update_user_meta( $user_id, 'billing_city', 'Springfield' );
+		update_user_meta( $user_id, 'billing_postcode', '62701' );
+		update_user_meta( $user_id, 'billing_country', 'US' );
+		update_user_meta( $user_id, 'billing_state', 'IL' );
+		update_user_meta( $user_id, 'billing_phone', '' );
+		wp_set_current_user( $user_id );
+
+		$user_info = WC_Facebookcommerce_Utils::get_user_info();
+
+		wp_set_current_user( 0 );
+
+		$this->assertSame( 'shopper@example.com', $user_info['em'] );
+		$this->assertSame( 'sam', $user_info['fn'] );
+		$this->assertSame( 'shopper', $user_info['ln'] );
+		$this->assertSame( (string) $user_id, $user_info['external_id'] );
+		$this->assertSame( 'springfield', $user_info['ct'] );
+		$this->assertSame( '62701', $user_info['zp'] );
+		$this->assertSame( 'us', $user_info['cn'] );
+		$this->assertSame( 'il', $user_info['st'] );
+		$this->assertArrayNotHasKey( 'country', $user_info );
+		// Empty fields are left out.
+		$this->assertArrayNotHasKey( 'ph', $user_info );
+	}
+
+	/**
+	 * Guests have no account details to match on.
+	 */
+	public function test_get_user_info_returns_nothing_for_guests() {
+		wp_set_current_user( 0 );
+
+		$this->assertSame( array(), WC_Facebookcommerce_Utils::get_user_info() );
+	}
+
     public function testRemoveHtmlTags() {
         $string = '<p>Hello World!</p>';
         $expectedOutput = 'Hello World!';

@@ -10,7 +10,6 @@ declare( strict_types=1 );
 
 namespace WooCommerce\Facebook\Tests\Unit\Events;
 
-use WooCommerce\Facebook\Events\AAMSettings;
 use WooCommerce\Facebook\Tests\AbstractWPUnitTestWithSafeFiltering;
 use WC_Facebookcommerce_EventsTracker;
 use ReflectionClass;
@@ -29,10 +28,6 @@ class FacebookCommerceEventsTrackerTest extends AbstractWPUnitTestWithSafeFilter
 	 */
 	private $instance;
 
-	/**
-	 * @var AAMSettings|null
-	 */
-	private $aam_settings;
 
 	/**
 	 * @var string|null Original HTTP_USER_AGENT value to restore after each test.
@@ -55,12 +50,6 @@ class FacebookCommerceEventsTrackerTest extends AbstractWPUnitTestWithSafeFilter
 
 		// Set a default browser User-Agent so tests are not blocked by crawler detection.
 		$_SERVER['HTTP_USER_AGENT'] = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-
-		$this->aam_settings = new AAMSettings( array(
-			'enableAutomaticMatching'        => true,
-			'enabledAutomaticMatchingFields' => array( 'em', 'fn', 'ln', 'ph', 'ct', 'st', 'zp', 'country' ),
-			'pixelId'                        => 'test_pixel_123',
-		) );
 	}
 
 	/**
@@ -68,7 +57,6 @@ class FacebookCommerceEventsTrackerTest extends AbstractWPUnitTestWithSafeFilter
 	 */
 	public function tearDown(): void {
 		$this->instance     = null;
-		$this->aam_settings = null;
 
 		// Restore original User-Agent.
 		if ( null === $this->original_user_agent ) {
@@ -101,7 +89,7 @@ class FacebookCommerceEventsTrackerTest extends AbstractWPUnitTestWithSafeFilter
 			}
 		);
 
-		$tracker = new WC_Facebookcommerce_EventsTracker( array(), $this->aam_settings );
+		$tracker = new WC_Facebookcommerce_EventsTracker( array() );
 
 		return $tracker;
 	}
@@ -131,7 +119,7 @@ class FacebookCommerceEventsTrackerTest extends AbstractWPUnitTestWithSafeFilter
 			}
 		);
 
-		$tracker = new WC_Facebookcommerce_EventsTracker( array(), $this->aam_settings );
+		$tracker = new WC_Facebookcommerce_EventsTracker( array() );
 		$filter->teardown_safely_immediately();
 
 		return $tracker;
@@ -1160,7 +1148,7 @@ class FacebookCommerceEventsTrackerTest extends AbstractWPUnitTestWithSafeFilter
 			'ln' => 'Doe',
 		);
 
-		$tracker = new WC_Facebookcommerce_EventsTracker( $user_info, $this->aam_settings );
+		$tracker = new WC_Facebookcommerce_EventsTracker( $user_info );
 
 		$this->assertInstanceOf(
 			WC_Facebookcommerce_EventsTracker::class,
@@ -1182,7 +1170,7 @@ class FacebookCommerceEventsTrackerTest extends AbstractWPUnitTestWithSafeFilter
 			}
 		);
 
-		$tracker = new WC_Facebookcommerce_EventsTracker( array(), $this->aam_settings );
+		$tracker = new WC_Facebookcommerce_EventsTracker( array() );
 
 		$this->assertInstanceOf(
 			WC_Facebookcommerce_EventsTracker::class,
@@ -1987,5 +1975,82 @@ class FacebookCommerceEventsTrackerTest extends AbstractWPUnitTestWithSafeFilter
 
 		$this->assertArrayHasKey( 'net_revenue', $custom_data );
 		$this->assertSame( 5.99, (float) $custom_data['net_revenue'] );
+	}
+
+	/**
+	 * Calls the tracker's private get_user_data_from_billing_address().
+	 *
+	 * @param WC_Facebookcommerce_EventsTracker $tracker the tracker.
+	 * @param \WC_Order                         $order   the order.
+	 * @return array
+	 */
+	private function get_purchase_user_data( WC_Facebookcommerce_EventsTracker $tracker, \WC_Order $order ): array {
+		$method = ( new ReflectionClass( $tracker ) )->getMethod( 'get_user_data_from_billing_address' );
+		$method->setAccessible( true );
+
+		return $method->invoke( $tracker, $order );
+	}
+
+	/**
+	 * Purchase user data is manual advanced matching: every billing field on the order is
+	 * reported, with no Automatic Advanced Matching settings deciding what is kept.
+	 *
+	 * @covers WC_Facebookcommerce_EventsTracker::get_user_data_from_billing_address
+	 */
+	public function test_purchase_user_data_includes_every_billing_field(): void {
+		$tracker = $this->create_tracker_with_pixel_enabled();
+
+		$order = new \WC_Order();
+		$order->set_customer_id( 42 );
+		$order->set_billing_first_name( 'Casey' );
+		$order->set_billing_last_name( 'Customer' );
+		$order->set_billing_email( 'customer@example.com' );
+		$order->set_billing_phone( '5551234567' );
+		$order->set_billing_city( 'Springfield' );
+		$order->set_billing_state( 'IL' );
+		$order->set_billing_postcode( '62701' );
+		$order->set_billing_country( 'US' );
+
+		$this->assertSame(
+			array(
+				'fn'          => 'Casey',
+				'ln'          => 'Customer',
+				'em'          => 'customer@example.com',
+				'zp'          => '62701',
+				'st'          => 'IL',
+				'country'     => 'US',
+				'ct'          => 'Springfield',
+				'ph'          => '5551234567',
+				'external_id' => '42',
+			),
+			$this->get_purchase_user_data( $tracker, $order )
+		);
+	}
+
+	/**
+	 * Billing fields the order leaves empty are left out, and the current user's details fill
+	 * in for anything the order does not carry.
+	 *
+	 * @covers WC_Facebookcommerce_EventsTracker::get_user_data_from_billing_address
+	 */
+	public function test_purchase_user_data_omits_empty_fields_and_keeps_user_info(): void {
+		$this->add_filter_with_safe_teardown(
+			'facebook_for_woocommerce_integration_pixel_enabled',
+			function () {
+				return true;
+			}
+		);
+		$tracker = new WC_Facebookcommerce_EventsTracker( array( 'cn' => 'us' ) );
+
+		$order = new \WC_Order();
+		$order->set_billing_email( 'guest@example.com' );
+
+		$this->assertSame(
+			array(
+				'cn' => 'us',
+				'em' => 'guest@example.com',
+			),
+			$this->get_purchase_user_data( $tracker, $order )
+		);
 	}
 }

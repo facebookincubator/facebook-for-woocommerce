@@ -12,7 +12,6 @@ namespace WooCommerce\Facebook\Tests\Unit\Events;
 
 use ReflectionClass;
 use WC_Facebookcommerce_EventsTracker;
-use WooCommerce\Facebook\Events\AAMSettings;
 use WooCommerce\Facebook\Tests\AbstractWPUnitTestWithSafeFiltering;
 
 /**
@@ -89,15 +88,7 @@ class EventsTrackerQuantityClampTest extends AbstractWPUnitTestWithSafeFiltering
 			}
 		);
 
-		$aam_settings = new AAMSettings(
-			array(
-				'enableAutomaticMatching'        => true,
-				'enabledAutomaticMatchingFields' => array( 'em' ),
-				'pixelId'                        => 'test_pixel_123',
-			)
-		);
-
-		return new WC_Facebookcommerce_EventsTracker( array(), $aam_settings );
+		return new WC_Facebookcommerce_EventsTracker( array() );
 	}
 
 	/**
