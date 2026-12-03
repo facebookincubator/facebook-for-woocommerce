@@ -1079,6 +1079,36 @@ class BackgroundJobHandlerTest extends AbstractWPUnitTestWithOptionIsolationAndS
 	}
 
 	/**
+	 * A job queued while the empty healthcheck is being removed must retain a scheduled retry.
+	 */
+	public function test_cron_healthcheck_reschedules_when_job_is_queued_during_unscheduling() {
+		$this->add_filter_with_safe_teardown( 'wp_doing_cron', '__return_true' );
+		$this->add_filter_with_safe_teardown( 'cron_schedules', [ $this->handler, 'schedule_cron_healthcheck' ] );
+		$this->invokeMethod( $this->handler, 'schedule_event' );
+
+		$job = null;
+		$this->add_filter_with_safe_teardown(
+			'pre_unschedule_event',
+			function ( $pre, $timestamp, $hook ) use ( &$job ) {
+				if ( 'test_background_job_cron' === $hook && null === $job ) {
+					$job = $this->handler->create_job( [ 'data' => [ 'item' ] ] );
+				}
+				return $pre;
+			},
+			10,
+			3
+		);
+
+		$this->handler->handle_cron_healthcheck();
+		$this->assertNotNull( $job );
+		$this->assertNotFalse( wp_next_scheduled( 'test_background_job_cron' ) );
+
+		$this->handler->handle_cron_healthcheck();
+		$this->assertSame( 'completed', $this->handler->get_job( $job->id )->status );
+		$this->assertFalse( wp_next_scheduled( 'test_background_job_cron' ) );
+	}
+
+	/**
 	 * Test that the cron healthcheck leaves the queue to a process that holds the lock
 	 */
 	public function test_cron_healthcheck_does_nothing_while_process_running() {

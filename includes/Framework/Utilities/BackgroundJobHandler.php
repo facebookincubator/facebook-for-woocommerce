@@ -1434,7 +1434,14 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	 * @since 4.4.0
 	 */
 	protected function complete() {
-		// unschedule the cron healthcheck
+		$this->unschedule_healthcheck_if_queue_empty();
+	}
+
+
+	/**
+	 * Unschedules the healthcheck and restores it if a job arrived during cancellation.
+	 */
+	private function unschedule_healthcheck_if_queue_empty() {
 		$this->clear_scheduled_event();
 
 		// A job queued since the queue was last checked may have scheduled the healthcheck just before it was cleared,
@@ -1489,8 +1496,7 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 			return;
 		}
 		if ( $this->is_queue_empty() ) {
-			// no data to process
-			$this->clear_scheduled_event();
+			$this->unschedule_healthcheck_if_queue_empty();
 			return;
 		}
 		$this->process_queue();
