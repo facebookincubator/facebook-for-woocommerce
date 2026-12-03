@@ -65,7 +65,7 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	/** @var string debug message, used by the system status tool */
 	protected $debug_message;
 
-	/** @var string transient key for caching queue empty status */
+	/** @var string option name of the row caching whether the queue is empty, see is_queue_empty() */
 	protected $queue_empty_cache_key;
 
 	/** @var string transient key for caching sync in progress status */
@@ -73,6 +73,12 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 
 	/** @var string value of the process lock row this instance holds, empty when it holds none */
 	protected $lock_value = '';
+
+	/** @var bool whether another process took over the lock this instance held, see renew_lock() */
+	protected $lock_lost = false;
+
+	/** @var string prefix of the previous version's transient lock when this version writes it, see mirror_legacy_lock() */
+	const LEGACY_LOCK_MIRROR_PREFIX = 'token-auth|';
 
 
 	/**
@@ -249,19 +255,82 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	/**
 	 * Determines whether a process running the previous version holds its transient-based lock.
 	 *
+	 * The transient is ignored when this version wrote it, see mirror_legacy_lock().
+	 *
 	 * @since 3.7.10
 	 * @return bool
 	 */
 	protected function is_legacy_lock_held() {
-		return $this->is_legacy_grace_period() && false !== get_transient( "{$this->identifier}_process_lock" );
+		if ( ! $this->is_legacy_grace_period() ) {
+			return false;
+		}
+
+		$legacy_lock = get_transient( $this->get_legacy_lock_name() );
+
+		return false !== $legacy_lock && 0 !== strpos( (string) $legacy_lock, self::LEGACY_LOCK_MIRROR_PREFIX );
+	}
+
+
+	/**
+	 * Gets the name of the transient the previous version used as its process lock.
+	 *
+	 * @since 3.7.10
+	 * @return string
+	 */
+	protected function get_legacy_lock_name() {
+		return "{$this->identifier}_process_lock";
+	}
+
+
+	/**
+	 * Writes the previous version's transient lock for the lock this process holds, during the legacy grace period.
+	 *
+	 * A process still running the previous version right after an update only checks that transient, so without it
+	 * such a process would claim the job this one is processing. The value is prefixed so this version can tell it
+	 * from a lock the previous version holds.
+	 *
+	 * @since 3.7.10
+	 */
+	protected function mirror_legacy_lock() {
+		if ( '' === $this->lock_value || ! $this->is_legacy_grace_period() ) {
+			return;
+		}
+
+		$parts = explode( '|', $this->lock_value );
+
+		set_transient( $this->get_legacy_lock_name(), self::LEGACY_LOCK_MIRROR_PREFIX . $parts[0], max( 1, (int) $parts[1] - time() ) );
+	}
+
+
+	/**
+	 * Deletes the previous version's transient lock if this process wrote it.
+	 *
+	 * @since 3.7.10
+	 */
+	protected function release_legacy_lock_mirror() {
+		if ( '' === $this->lock_value ) {
+			return;
+		}
+
+		$parts  = explode( '|', $this->lock_value );
+		$mirror = self::LEGACY_LOCK_MIRROR_PREFIX . $parts[0];
+
+		if ( get_transient( $this->get_legacy_lock_name() ) === $mirror ) {
+			delete_transient( $this->get_legacy_lock_name() );
+		}
 	}
 
 
 	/**
 	 * Check whether job queue is empty or not
 	 *
-	 * Uses transient caching to avoid expensive database queries on every request.
-	 * The cache is invalidated when jobs are created, updated, or completed.
+	 * The result is cached in an options row, to avoid counting jobs on every check. The row is deleted whenever a job
+	 * is created or changes status, see invalidate_queue_cache(). A count can race with such a change: it may start
+	 * before a job is queued and finish after the cache was invalidated for it, and caching that count would hide the
+	 * job, and lead the cron healthcheck to unschedule itself, until the next change. So the row is claimed before
+	 * counting and the count is only written over that claim: if the cache was invalidated meanwhile, the claim is
+	 * gone and the count is not cached. The table is queried directly so these writes stay atomic with a persistent
+	 * object cache.
 	 *
 	 * @since 4.4.0
 	 * @return bool True if queue is empty, false otherwise
@@ -274,11 +343,15 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 			return true; // Assume empty on frontend to avoid query
 		}
 
-		// Check cache first
-		$cached = get_transient( $this->queue_empty_cache_key );
-		if ( false !== $cached ) {
-			return 'empty' === $cached;
+		$cached = $this->get_queue_state();
+
+		if ( null !== $cached && preg_match( '/^(empty|not_empty)\|(\d+)\z/', $cached, $matches ) && (int) $matches[2] > time() ) {
+			return 'empty' === $matches[1];
 		}
+
+		// Claim the row, replacing an expired result or the claim of a process that died while counting.
+		$claim   = 'counting|' . wp_generate_password( 12, false );
+		$claimed = $this->replace_queue_state( $cached, $claim );
 
 		global $wpdb;
 
@@ -303,21 +376,94 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 
 		$is_empty = intval( $count ) === 0;
 
-		// Cache the result for 1 hour as a safety net - it will be invalidated when job status changes
-		set_transient( $this->queue_empty_cache_key, $is_empty ? 'empty' : 'not_empty', HOUR_IN_SECONDS );
+		// Cache the result for 1 hour as a safety net, unless the cache was invalidated while counting.
+		if ( $claimed ) {
+			$this->replace_queue_state( $claim, ( $is_empty ? 'empty' : 'not_empty' ) . '|' . ( time() + HOUR_IN_SECONDS ) );
+		}
 
 		return $is_empty;
+	}
+
+
+	/**
+	 * Gets the value of the row caching whether the queue is empty, read from the database.
+	 *
+	 * @since 3.7.10
+	 * @return string|null The cached value, or null when nothing is cached
+	 */
+	protected function get_queue_state() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Reads the live queue cache row; must bypass the object cache.
+		return $wpdb->get_var(
+			$wpdb->prepare(
+				"SELECT option_value FROM {$wpdb->options} WHERE option_name = %s",
+				$this->queue_empty_cache_key
+			)
+		);
+	}
+
+
+	/**
+	 * Sets the value of the row caching whether the queue is empty, only if it still holds the expected value.
+	 *
+	 * @since 3.7.10
+	 * @param string|null $expected the value the row must hold, or null if the row must not exist
+	 * @param string      $value    the new value
+	 * @return bool Whether the value was written
+	 */
+	protected function replace_queue_state( $expected, $value ) {
+		global $wpdb;
+
+		if ( null === $expected ) {
+			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic creation of the queue cache row; must bypass the object cache.
+			return 1 === $wpdb->query(
+				$wpdb->prepare(
+					"INSERT IGNORE INTO {$wpdb->options} (option_name, option_value, autoload) VALUES (%s, %s, 'no')",
+					$this->queue_empty_cache_key,
+					$value
+				)
+			);
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic compare-and-swap of the queue cache row; must bypass the object cache.
+		return 1 === $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+				$value,
+				$this->queue_empty_cache_key,
+				$expected
+			)
+		);
+	}
+
+
+	/**
+	 * Deletes the row caching whether the queue is empty, so the next check counts the jobs.
+	 *
+	 * @since 3.7.10
+	 */
+	protected function forget_queue_state() {
+		global $wpdb;
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Deletes the queue cache row; must bypass the object cache.
+		$wpdb->query(
+			$wpdb->prepare(
+				"DELETE FROM {$wpdb->options} WHERE option_name = %s",
+				$this->queue_empty_cache_key
+			)
+		);
 	}
 
 	/**
 	 * Invalidate the queue empty cache.
 	 *
-	 * Should be called when job status changes (create, update, complete, fail, delete).
+	 * Should be called when job status changes (create, update, complete, fail, delete), after the change is written.
 	 *
 	 * @since 3.5.0
 	 */
 	protected function invalidate_queue_cache() {
-		delete_transient( $this->queue_empty_cache_key );
+		$this->forget_queue_state();
 		delete_transient( $this->sync_in_progress_cache_key );
 		// Also clear the is_sync_in_progress cache used by Sync class
 		delete_transient( 'wc_facebook_sync_in_progress' );
@@ -417,10 +563,112 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 		}
 
 		$this->lock_value = $lock_value;
+		$this->lock_lost  = false;
 		// set start time of current process
 		$this->start_time = time();
 
+		$this->mirror_legacy_lock();
+
+		// Sending a batch can outlast the lock: see renew_lock_before_http_request().
+		add_filter( 'pre_http_request', [ $this, 'renew_lock_before_http_request' ], PHP_INT_MAX, 3 );
+
 		return true;
+	}
+
+
+	/**
+	 * Extends the lock this process holds, so that it doesn't expire within the given number of seconds.
+	 *
+	 * The lock only covers a process for as long as its duration, which a slow batch request can outlast, and another
+	 * process would then take it over and send the same items again. The extension is a compare-and-swap on the value
+	 * this process wrote, so it fails if another process took the lock over already, and this process then stops
+	 * writing job state, see has_lost_lock().
+	 *
+	 * @since 3.7.10
+	 * @param int|null $duration seconds the lock must remain valid for, defaults to the lock duration
+	 * @return bool Whether this process still holds the lock
+	 */
+	protected function renew_lock( $duration = null ) {
+		global $wpdb;
+
+		if ( '' === $this->lock_value ) {
+			return false;
+		}
+
+		list( $token, $expires ) = explode( '|', $this->lock_value );
+
+		$expires    = max( (int) $expires, time() + ( null === $duration ? $this->get_lock_duration() : (int) $duration ) );
+		$lock_value = $token . '|' . $expires;
+
+		// Nothing to extend, and the lock can't have been taken over, as it hasn't expired.
+		if ( $lock_value === $this->lock_value ) {
+			return true;
+		}
+
+		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Atomic compare-and-swap of the lock; must bypass the object cache.
+		$renewed = 1 === $wpdb->query(
+			$wpdb->prepare(
+				"UPDATE {$wpdb->options} SET option_value = %s WHERE option_name = %s AND option_value = %s",
+				$lock_value,
+				$this->get_lock_name(),
+				$this->lock_value
+			)
+		);
+
+		if ( ! $renewed ) {
+			remove_filter( 'pre_http_request', [ $this, 'renew_lock_before_http_request' ], PHP_INT_MAX );
+
+			$this->lock_value = '';
+			$this->lock_lost  = true;
+
+			return false;
+		}
+
+		$this->lock_value = $lock_value;
+
+		$this->mirror_legacy_lock();
+
+		return true;
+	}
+
+
+	/**
+	 * Extends the lock before each HTTP request made while this process holds it, to cover the request's timeout.
+	 *
+	 * Items are prepared within the lock, then sent to Meta in a request that may wait up to its timeout, and be
+	 * retried, so the lock is extended before every attempt rather than once for the whole job. If another process took
+	 * the lock over meanwhile, it is processing the same job, so the request is not sent.
+	 *
+	 * @internal
+	 *
+	 * @since 3.7.10
+	 *
+	 * @param false|array|\WP_Error $preempt whether to preempt the request's return value
+	 * @param array                 $args    HTTP request arguments
+	 * @param string                $url     request URL
+	 * @return false|array|\WP_Error
+	 */
+	public function renew_lock_before_http_request( $preempt, $args, $url ) { // phpcs:ignore Generic.CodeAnalysis.UnusedFunctionParameter.FoundAfterLastUsed -- Filter signature.
+		$timeout = isset( $args['timeout'] ) ? (int) ceil( (float) $args['timeout'] ) : 5;
+
+		if ( ! $this->renew_lock( $this->get_lock_duration() + $timeout ) ) {
+			return new \WP_Error( 'background_process_lock_lost', 'Another background process took over the job.' );
+		}
+
+		return $preempt;
+	}
+
+
+	/**
+	 * Determines whether another process took over the lock this process held while it was processing a job.
+	 *
+	 * That process works through the same job, from the progress saved last, so this one must not save job state.
+	 *
+	 * @since 3.7.10
+	 * @return bool
+	 */
+	protected function has_lost_lock() {
+		return $this->lock_lost;
 	}
 
 
@@ -439,6 +687,10 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 		if ( '' === $this->lock_value ) {
 			return $this;
 		}
+
+		remove_filter( 'pre_http_request', [ $this, 'renew_lock_before_http_request' ], PHP_INT_MAX );
+
+		$this->release_legacy_lock_mirror();
 
 		// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- Releases the lock only if this process still holds it; must bypass the object cache.
 		$wpdb->query(
@@ -845,10 +1097,24 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	 * @throws \Exception Upon error.
 	 */
 	protected function handle() {
-		// Acquired here, after maybe_handle() verified the nonce, so unauthenticated requests can't hold the lock.
+		// Called after maybe_handle() verified the request's token, so unauthenticated requests can't hold the lock.
+		$this->process_queue();
+
+		wp_die();
+	}
+
+
+	/**
+	 * Processes jobs while this process holds the lock and remains within server memory and time limits.
+	 *
+	 * @since 3.7.10
+	 *
+	 * @throws \Exception Upon error.
+	 */
+	protected function process_queue() {
 		if ( ! $this->lock_process() ) {
 			// another process is handling the queue
-			wp_die();
+			return;
 		}
 
 		do {
@@ -861,14 +1127,15 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 			register_shutdown_function( [ $this, 'handle_shutdown' ], $job );
 			// Start processing
 			$this->process_job( $job );
-		} while ( ! $this->time_exceeded() && ! $this->memory_exceeded() && ! $this->is_queue_empty() );
+			// Renewing the lock covers preparing the next job's items, and stops if another process took the lock over.
+		} while ( ! $this->time_exceeded() && ! $this->memory_exceeded() && ! $this->is_queue_empty() && $this->renew_lock() );
 
 		// Unlock before the final queue check: dispatch() skips the loopback request while the lock is held, so a job
 		// queued until now relies on this check, and one queued after the unlock dispatches by itself.
 		$this->unlock_process();
 
-		// Read the queue from the database, not a cached result that may predate a job queued while running.
-		delete_transient( $this->queue_empty_cache_key );
+		// Count the jobs again rather than rely on a result cached while running.
+		$this->forget_queue_state();
 
 		// Start next job or complete process
 		if ( ! $this->is_queue_empty() ) {
@@ -876,8 +1143,6 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 		} else {
 			$this->complete();
 		}
-
-		wp_die();
 	}
 
 
@@ -991,7 +1256,7 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 		if ( is_string( $job ) ) {
 			$job = $this->get_job( $job );
 		}
-		if ( ! $job ) {
+		if ( ! $job || $this->has_lost_lock() ) {
 			return false;
 		}
 		$job->updated_at = current_time( 'mysql' );
@@ -1027,7 +1292,7 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 		if ( is_string( $job ) ) {
 			$job = $this->get_job( $job );
 		}
-		if ( ! $job ) {
+		if ( ! $job || $this->has_lost_lock() ) {
 			return false;
 		}
 		$job->status       = 'completed';
@@ -1066,7 +1331,7 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 		if ( is_string( $job ) ) {
 			$job = $this->get_job( $job );
 		}
-		if ( ! $job ) {
+		if ( ! $job || $this->has_lost_lock() ) {
 			return false;
 		}
 		$job->status    = 'failed';
@@ -1171,6 +1436,12 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	protected function complete() {
 		// unschedule the cron healthcheck
 		$this->clear_scheduled_event();
+
+		// A job queued since the queue was last checked may have scheduled the healthcheck just before it was cleared,
+		// so it is restored if the queue holds a job now. A job queued after this check schedules it again by itself.
+		if ( ! $this->is_queue_empty() ) {
+			$this->schedule_event();
+		}
 	}
 
 
@@ -1203,22 +1474,26 @@ abstract class BackgroundJobHandler extends AsyncRequest {
 	/**
 	 * Handle cron healthcheck
 	 *
-	 * Restart the background process if not already running
-	 * and data exists in the queue.
+	 * Processes the queue if it holds jobs and no process is already working through it.
+	 *
+	 * The queue is processed in the cron request itself rather than in a loopback request to admin-ajax.php. Loopback
+	 * requests are sent without cookies, and some stores block logged-out requests to admin-ajax.php, with a security
+	 * plugin, a firewall rule or HTTP authentication. There, no loopback request ever runs, and this healthcheck is what
+	 * keeps the queue moving.
 	 *
 	 * @since 4.4.0
 	 */
 	public function handle_cron_healthcheck() {
 		if ( $this->is_process_running() ) {
 			// background process already running
-			exit;
+			return;
 		}
 		if ( $this->is_queue_empty() ) {
 			// no data to process
 			$this->clear_scheduled_event();
-			exit;
+			return;
 		}
-		$this->dispatch();
+		$this->process_queue();
 	}
 
 
