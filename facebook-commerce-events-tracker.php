@@ -191,7 +191,7 @@ if ( ! class_exists( 'WC_Facebookcommerce_EventsTracker' ) ) :
 		private static function get_param_builder_hosts() {
 			$hosts = array();
 
-			foreach ( array( site_url(), home_url() ) as $url ) {
+			foreach ( array( get_site_url(), home_url() ) as $url ) {
 				$host = wp_parse_url( $url, PHP_URL_HOST );
 
 				if ( is_string( $host ) && '' !== $host ) {
