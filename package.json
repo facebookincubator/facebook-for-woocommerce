@@ -14,7 +14,7 @@
   "devDependencies": {
     "@playwright/test": "^1.65.0",
     "@wordpress/env": "^12.1.0",
-    "@wordpress/scripts": "^37.1.0",
+    "@wordpress/scripts": "^37.3.0",
     "jest": "^30.5.2",
     "jest-environment-jsdom": "^30.5.2",
     "jquery": "^3.7.1",
